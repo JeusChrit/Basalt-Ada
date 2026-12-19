@@ -22,6 +22,7 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -46,6 +47,17 @@ int Verifier::tile_format(int64_t l) const {
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
 #if BASALT_CUDA_CC >= 90
     if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return 40;
+#elif BASALT_CUDA_CC >= 89
+    {
+        const char* rot = std::getenv("BASALT_ADA_NVINT4_ROT");
+        const char* td  = std::getenv("BASALT_ADA_TILE_DECODE");
+        const bool is_rot = rot && rot[0] != '\0' && rot[0] != '0';
+        const bool is_td  = td  && td[0]  != '\0' && td[0]  != '0';
+        if ((is_rot || is_td) && f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) {
+            basalt::kernels::moe::set_nvint4_rot_symbol(is_rot ? 1 : 0);
+            return 40;
+        }
+    }
 #endif
     if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
     return 0;

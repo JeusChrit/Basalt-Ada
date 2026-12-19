@@ -61,6 +61,7 @@ struct TilePlan {
     int pairs = 0;
 };
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
+void set_nvint4_rot_symbol(int v);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
 
 

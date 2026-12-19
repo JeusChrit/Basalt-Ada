@@ -93,6 +93,33 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // NVFP4 kernels use (ggml halves it and doubles the codes)
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
 // the max with 0 (max takes the other operand of a NaN).
+
+static __constant__ int c_xt_nvint4 = 0;
+
+inline void set_nvint4_mode(int v) {
+    static thread_local int cur_dev = -1, cur_val = -1;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (cur_dev != dev || cur_val != v) {
+        cudaMemcpyToSymbol(c_xt_nvint4, &v, sizeof(int));
+        cur_dev = dev;
+        cur_val = v;
+    }
+}
+
+__device__ __forceinline__ void s4x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
+    // 4-bit two's complement (-8..7) -> IEEE FP16 bits (exact)
+    static constexpr uint16_t kS4[16] = {
+        0x0000, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700,
+        0xc800, 0xc700, 0xc600, 0xc500, 0xc400, 0xc200, 0xc000, 0xbc00,
+    };
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t byte = (w >> (j * 8)) & 0xffu;
+        d[j] = (uint32_t) kS4[byte & 0xfu] | ((uint32_t) kS4[byte >> 4] << 16);
+    }
+}
+
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
@@ -124,8 +151,8 @@ __device__ __forceinline__ void decode_row(const uint8_t* row, int o, int h, int
         const uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk + 4 + 8 * c);
         const uint32_t u1 = *reinterpret_cast<const uint32_t*>(blk + 8 + 8 * c);
         uint32_t d0[4], d1[4];
-        e2m1x8_f16x2(u0, d0);
-        e2m1x8_f16x2(u1, d1);
+        if (c_xt_nvint4) { s4x8_f16x2(u0, d0); s4x8_f16x2(u1, d1); }
+        else             { e2m1x8_f16x2(u0, d0); e2m1x8_f16x2(u1, d1); }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             p[j] = hmul2_u(d0[j], s2);
