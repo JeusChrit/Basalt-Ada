@@ -148,6 +148,7 @@ struct AdaGemmArgs {
     const int32_t *bounds, *blk_off, *ids, *dst_ids;
     float* dst;
     uint16_t* dst_f16;
+    uint16_t* dst_bf16;
     int64_t ld_dst;
     int n, w_cols, half;
     float cg, cu, swiglu_limit;
@@ -405,7 +406,9 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                 for (int r = 0; r < 4; ++r) {
                     const int col = rb * kAdaBR + warp_n * 32 + r * 8 + 2 * tig;
                     const float v0 = acc[mt][r][2 * h] * gscale, v1 = acc[mt][r][2 * h + 1] * gscale;
-                    if (a.dst_f16)
+                    if (a.dst_bf16)
+                        *reinterpret_cast<__nv_bfloat162*>(a.dst_bf16 + out_row * a.ld_dst + col) = __floats2bfloat162_rn(v0, v1);
+                    else if (a.dst_f16)
                         *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
                     else
                         *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
@@ -798,8 +801,11 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_w4a8_gemm_kernel(const Ada
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int col = rb * kAdaBR + warp_n * 32 + r * 8 + 2 * tig;
-                    *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) =
-                        make_float2(facc[mt][r][2 * h] * gscale, facc[mt][r][2 * h + 1] * gscale);
+                    const float v0 = facc[mt][r][2 * h] * gscale, v1 = facc[mt][r][2 * h + 1] * gscale;
+                    if (a.dst_bf16)
+                        *reinterpret_cast<__nv_bfloat162*>(a.dst_bf16 + out_row * a.ld_dst + col) = __floats2bfloat162_rn(v0, v1);
+                    else
+                        *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
                 }
             }
     }
@@ -1048,7 +1054,10 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 
 
 bool batch_supported() { return true; }
-bool tma_fits(int, int) { return false; }
+bool tma_fits(int n_embd, int ff) {
+    return n_embd > 0 && ff > 0 && (2 * ff) % kAdaBR == 0 && n_embd % kAdaBR == 0 &&
+           n_embd % kAdaBK == 0 && ff % kAdaBK == 0;
+}
 void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
     if (tokens <= 0) return;
     if (ada_use_w4a8() && cols == 2048) {
@@ -1125,7 +1134,7 @@ void run_batch(const Batch& b, void* stream) {
         for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
         dn.w_off = b.down_off; dn.a16 = static_cast<const uint16_t*>(b.a4h); dn.gs = b.gsh;
         dn.bounds = b.bounds; dn.blk_off = b.blk_off;
-        dn.dst = b.dm; dn.ld_dst = kN; dn.n = b.n; dn.w_cols = kFF; dn.half = kN / 2;
+        dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN; dn.n = b.n; dn.w_cols = kFF; dn.half = kN / 2;
         dim3 g_dn((unsigned) (kN / kAdaBR), (unsigned) blocks, 1);
         if (rot) ada_w4a8_gemm_kernel<false, false, false><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
         else     ada_w4a8_gemm_kernel<false, false, true> <<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
@@ -1150,7 +1159,7 @@ void run_batch(const Batch& b, void* stream) {
     dn.a16 = static_cast<const uint16_t*>(b.a4h);
     dn.gs = nullptr;
     dn.bounds = b.bounds; dn.blk_off = b.blk_off;
-    dn.dst = b.dm; dn.ld_dst = kN;
+    dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN;
     dn.n = b.n; dn.w_cols = kFF; dn.half = kN / 2;
     ada_gemm_kernel<false, false><<<dim3((unsigned) (kN / kAdaBR), (unsigned) blocks, 1), kAdaThreads, kAdaSmem, s>>>(dn);
     ck(cudaGetLastError(), "ada batch dn");
