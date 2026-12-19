@@ -271,7 +271,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(
             o.vram_reserve_given, o.vram_reserve_mib,
-            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, vram_floor_mib());
+            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, o.vram_reserve_given ? 0 : vram_floor_mib());
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }
