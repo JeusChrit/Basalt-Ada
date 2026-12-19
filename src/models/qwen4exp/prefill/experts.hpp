@@ -24,16 +24,17 @@ using namespace detail;
 
 inline bool ada_nvint4_rot_enabled() {
     static const bool v = [] {
+        auto check = [](const char* name) {
 #ifdef _MSC_VER
-        char* e = nullptr;
-        size_t len = 0;
-        bool on = (_dupenv_s(&e, &len, "BASALT_ADA_NVINT4_ROT") == 0 && e != nullptr && e[0] != '\0' && e[0] != '0');
-        std::free(e);
-        return on;
+            char* e = nullptr; size_t len = 0;
+            bool on = (_dupenv_s(&e, &len, name) == 0 && e != nullptr && e[0] != '\0' && e[0] != '0');
+            std::free(e); return on;
 #else
-        const char* e = std::getenv("BASALT_ADA_NVINT4_ROT");
-        return e && e[0] != '\0' && e[0] != '0';
+            const char* e = std::getenv(name);
+            return e && e[0] != '\0' && e[0] != '0';
 #endif
+        };
+        return check("BASALT_ADA_NVINT4_ROT") || check("BASALT_ADA_IMMA_U4_G64");
     }();
     return v;
 }
