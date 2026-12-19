@@ -1,4 +1,4 @@
-﻿// src/prefill/moe_fp4_ada.cuh - Ada (sm_89) NVFP4 MoE prefill fallback.
+// src/prefill/moe_fp4_ada.cuh - Ada (sm_89) NVFP4 MoE prefill fallback.
 #pragma once
 
 #include "basalt/core/progress.hpp"
@@ -138,7 +138,7 @@ __global__ void fill_ones_kernel(float* __restrict__ gs, int64_t n) {
 }
 
 struct AdaGemmArgs {
-    const uint8_t* blob[kMaxExperts];
+    const uint8_t* blob[kMaxBatch];
     const uint8_t* base;
     const unsigned long long* blobs;
     size_t stride, w_off, tail_off;
@@ -242,7 +242,7 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
 
     int j, tp;
     if (a.blk_off) {
-        const int y = blockIdx.y;
+        const int y = a.blk_off[0] + (int) blockIdx.y;
         if (y >= a.blk_off[a.n]) return;
         int lo = 0, hi = a.n;
         while (hi - lo > 1) {
@@ -587,7 +587,7 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 }
 
 
-bool batch_supported() { return false; }
+bool batch_supported() { return true; }
 bool tma_fits(int, int) { return false; }
 void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
     if (tokens <= 0) return;
@@ -604,9 +604,53 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
            "ada quantize_tokens_f16 2d");
     }
 }
-void run_batch(const Batch&, void*) {
-    basalt::log::error("basalt", "prefill fp4: run_batch requires sm_100+");
-    std::exit(1);
+void run_batch(const Batch& b, void* stream) {
+    if (b.n <= 0 || b.total_rows <= 0) return;
+    if (b.n > kMaxBatch) {
+        basalt::log::error("basalt", "prefill fp4: Ada batch of %d experts exceeds %d", b.n, kMaxBatch);
+        std::exit(1);
+    }
+    const int kN = b.n_embd, kFF = b.ff;
+    if (kN <= 0 || kFF <= 0 || (2 * kFF) % kAdaBR != 0 || kN % kAdaBR != 0 || kN % kAdaBK != 0 || kFF % kAdaBK != 0) {
+        basalt::log::error("basalt", "prefill fp4: bad Ada batch widths n_embd=%d ff=%d", kN, kFF);
+        std::exit(1);
+    }
+    static std::atomic<bool> batch_raised[64];
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "device");
+    if (!batch_raised[dev].load(std::memory_order_acquire)) {
+        auto opt = [](auto fn) {
+            ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kAdaSmem), "smem");
+            ck(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100), "carveout");
+        };
+        opt(ada_gemm_kernel<true, true>);
+        opt(ada_gemm_kernel<false, false>);
+        batch_raised[dev].store(true, std::memory_order_release);
+    }
+    const int64_t blocks = max_blocks(b.total_rows, b.n);
+    const cudaStream_t s = (cudaStream_t) stream;
+
+    AdaGemmArgs gu{};
+    for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+    gu.w_off = 0; gu.tail_off = b.tail_off;
+    gu.a16 = static_cast<const uint16_t*>(b.a4x);
+    gu.gs = b.gsx;
+    gu.bounds = b.bounds; gu.blk_off = b.blk_off; gu.ids = b.ids;
+    gu.dst_f16 = static_cast<uint16_t*>(b.a4h);
+    gu.ld_dst = kFF; gu.n = b.n; gu.w_cols = kN; gu.half = kFF;
+    ada_gemm_kernel<true, true><<<dim3((unsigned) (2 * kFF / kAdaBR), (unsigned) blocks, 1), kAdaThreads, kAdaSmem, s>>>(gu);
+    ck(cudaGetLastError(), "ada batch gu");
+
+    AdaGemmArgs dn{};
+    for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
+    dn.w_off = b.down_off;
+    dn.a16 = static_cast<const uint16_t*>(b.a4h);
+    dn.gs = nullptr;
+    dn.bounds = b.bounds; dn.blk_off = b.blk_off;
+    dn.dst = b.dm; dn.ld_dst = kN;
+    dn.n = b.n; dn.w_cols = kFF; dn.half = kN / 2;
+    ada_gemm_kernel<false, false><<<dim3((unsigned) (kN / kAdaBR), (unsigned) blocks, 1), kAdaThreads, kAdaSmem, s>>>(dn);
+    ck(cudaGetLastError(), "ada batch dn");
 }
 void warm() {}
 
