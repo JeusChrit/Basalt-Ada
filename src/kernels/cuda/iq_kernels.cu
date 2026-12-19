@@ -272,9 +272,286 @@ size_t native_expert_act_bytes(const cpu::NativeFmt& f) {
     return (size_t) (f.n_embd / 32) * sizeof(block_q8_1);
 }
 
+
+namespace {
+inline bool ada_imma_u4_g64_dec_on() {
+    static const bool v = []() {
+#ifdef _MSC_VER
+        char* e = nullptr; size_t len = 0;
+        bool on = (_dupenv_s(&e, &len, "BASALT_ADA_IMMA_U4_G64") == 0 && e != nullptr && e[0] != '\0' && e[0] != '0');
+        std::free(e);
+        return on;
+#else
+        const char* e = std::getenv("BASALT_ADA_IMMA_U4_G64");
+        return e && e[0] != '\0' && e[0] != '0';
+#endif
+    }();
+    return v;
+}
+
+// Fused Rademacher H_2048 FWHT + q8_1_store (1 block of 512 threads per token, replaces quantize_q8_1_rows 1-for-1).
+__global__ void __launch_bounds__(512) imma_fwht_2048_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y,
+                                                                  int64_t n_rows) {
+    const int64_t row = blockIdx.x;
+    if (row >= n_rows) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, base = tid << 2;
+    __shared__ float smem[2048];
+
+    const float4 f4 = *reinterpret_cast<const float4*>(x + row * 2048 + base);
+    float v0 = f4.x, v1 = f4.y, v2 = f4.z, v3 = f4.w;
+    if ((uint32_t(base + 0) * 2654435761u) >> 31) v0 = -v0;
+    if ((uint32_t(base + 1) * 2654435761u) >> 31) v1 = -v1;
+    if ((uint32_t(base + 2) * 2654435761u) >> 31) v2 = -v2;
+    if ((uint32_t(base + 3) * 2654435761u) >> 31) v3 = -v3;
+
+    float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+    v0 = a0 + a2; v2 = a0 - a2;
+    v1 = a1 + a3; v3 = a1 - a3;
+#pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        float q0 = __shfl_xor_sync(0xffffffffu, v0, mask);
+        float q1 = __shfl_xor_sync(0xffffffffu, v1, mask);
+        float q2 = __shfl_xor_sync(0xffffffffu, v2, mask);
+        float q3 = __shfl_xor_sync(0xffffffffu, v3, mask);
+        if (lane & mask) { v0 = q0 - v0; v1 = q1 - v1; v2 = q2 - v2; v3 = q3 - v3; }
+        else             { v0 = v0 + q0; v1 = v1 + q1; v2 = v2 + q2; v3 = v3 + q3; }
+    }
+    smem[base + 0] = v0; smem[base + 1] = v1; smem[base + 2] = v2; smem[base + 3] = v3;
+    __syncthreads();
+#pragma unroll
+    for (int stride = 128; stride < 2048; stride <<= 1) {
+#pragma unroll
+        for (int rep = 0; rep < 2; ++rep) {
+            int p = tid + rep * 512;
+            int blk = p / stride, off = p - blk * stride;
+            int i0 = (blk << 1) * stride + off, i1 = i0 + stride;
+            float x0 = smem[i0], x1 = smem[i1];
+            smem[i0] = x0 + x1; smem[i1] = x0 - x1;
+        }
+        __syncthreads();
+    }
+    constexpr float inv_s = 0.02209708691207961f;  // 1 / sqrt(2048)
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int idx = (warp * 4 + b) * 32 + lane;
+        q8_1_store(smem[idx] * inv_s, y, (long long) row * 2048 + idx);
+    }
+}
+
+// Fused SwiGLU + Rademacher H_512 FWHT + q8_1_store (1 block of 128 threads per active entry).
+__global__ void __launch_bounds__(128) imma_u4_g64_dec_swiglu_fwht_q8_kernel(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+    block_q8_1* __restrict__ hq
+) {
+    const int e0 = grp_start[0], e1 = grp_start[*n_groups];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, base = tid << 2;
+    __shared__ float smem[512];
+
+    for (int e = e0 + (int) blockIdx.x; e < e1; e += (int) gridDim.x) {
+        const float4 gf = *reinterpret_cast<const float4*>(gate + (size_t) e * 512 + base);
+        const float4 uf = *reinterpret_cast<const float4*>(up   + (size_t) e * 512 + base);
+        float v0 = __fmul_rn(gf.x / (1.0f + __expf(-gf.x)), uf.x);
+        float v1 = __fmul_rn(gf.y / (1.0f + __expf(-gf.y)), uf.y);
+        float v2 = __fmul_rn(gf.z / (1.0f + __expf(-gf.z)), uf.z);
+        float v3 = __fmul_rn(gf.w / (1.0f + __expf(-gf.w)), uf.w);
+        if ((uint32_t(base + 0) * 2654435761u) >> 31) v0 = -v0;
+        if ((uint32_t(base + 1) * 2654435761u) >> 31) v1 = -v1;
+        if ((uint32_t(base + 2) * 2654435761u) >> 31) v2 = -v2;
+        if ((uint32_t(base + 3) * 2654435761u) >> 31) v3 = -v3;
+
+        float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+        v0 = a0 + a2; v2 = a0 - a2;
+        v1 = a1 + a3; v3 = a1 - a3;
+#pragma unroll
+        for (int mask = 1; mask <= 16; mask <<= 1) {
+            float q0 = __shfl_xor_sync(0xffffffffu, v0, mask);
+            float q1 = __shfl_xor_sync(0xffffffffu, v1, mask);
+            float q2 = __shfl_xor_sync(0xffffffffu, v2, mask);
+            float q3 = __shfl_xor_sync(0xffffffffu, v3, mask);
+            if (lane & mask) { v0 = q0 - v0; v1 = q1 - v1; v2 = q2 - v2; v3 = q3 - v3; }
+            else             { v0 = v0 + q0; v1 = v1 + q1; v2 = v2 + q2; v3 = v3 + q3; }
+        }
+        smem[base + 0] = v0; smem[base + 1] = v1; smem[base + 2] = v2; smem[base + 3] = v3;
+        __syncthreads();
+#pragma unroll
+        for (int stride = 128; stride < 512; stride <<= 1) {
+#pragma unroll
+            for (int rep = 0; rep < 2; ++rep) {
+                int p = tid + rep * 128;
+                int blk = p / stride, off = p - blk * stride;
+                int i0 = (blk << 1) * stride + off, i1 = i0 + stride;
+                float x0 = smem[i0], x1 = smem[i1];
+                smem[i0] = x0 + x1; smem[i1] = x0 - x1;
+            }
+            __syncthreads();
+        }
+        constexpr float inv_s = 0.04419417382415922f;  // 1 / sqrt(512)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int idx = (warp * 4 + b) * 32 + lane;
+            q8_1_store(smem[idx] * inv_s, hq, (long long) e * 512 + idx);
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void imma_unpack_u4_32B(const uint4 q0, const uint4 q1, int (&w0)[8], int (&w1)[8]) {
+    const uint32_t a[4] = { q0.x, q0.y, q0.z, q0.w };
+    const uint32_t b[4] = { q1.x, q1.y, q1.z, q1.w };
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t ev0 = a[i] & 0x0F0F0F0Fu, od0 = (a[i] >> 4) & 0x0F0F0F0Fu;
+        w0[2 * i + 0] = (int) __byte_perm(ev0, od0, 0x5140u);
+        w0[2 * i + 1] = (int) __byte_perm(ev0, od0, 0x7362u);
+        const uint32_t ev1 = b[i] & 0x0F0F0F0Fu, od1 = (b[i] >> 4) & 0x0F0F0F0Fu;
+        w1[2 * i + 0] = (int) __byte_perm(ev1, od1, 0x5140u);
+        w1[2 * i + 1] = (int) __byte_perm(ev1, od1, 0x7362u);
+    }
+}
+
+__device__ __forceinline__ float imma_dot_u4_64_q8(const int (&w0)[8], const int (&w1)[8], float2 sz,
+                                                   const block_q8_1* __restrict__ y0,
+                                                   const block_q8_1* __restrict__ y1) {
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        sumi0 = ggml_cuda_dp4a(w0[j], get_int_b4(y0->qs, j), sumi0);
+        sumi1 = ggml_cuda_dp4a(w1[j], get_int_b4(y1->qs, j), sumi1);
+    }
+    const float2 ds0 = __half22float2(y0->ds);
+    const float2 ds1 = __half22float2(y1->ds);
+    return fmaf(sz.x, fmaf(ds0.x, (float) sumi0, ds1.x * (float) sumi1), sz.y * (ds0.y + ds1.y));
+}
+
+// Loop-free native gate_up decode: 32 warp lanes = 32 groups of 64 weights (K=2048), 8 rows/CTA.
+__global__ void __launch_bounds__(256) imma_u4_g64_dec_gu_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, float* __restrict__ gate, float* __restrict__ up
+) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= 1024) return;
+    const bool is_up = row >= 512;
+    const int r = is_up ? row - 512 : row;
+    const size_t mat_off = is_up ? 589824u : 0u;
+    const size_t q_off = mat_off + (size_t) r * 1024u + (size_t) lane * 32u;
+    const size_t sz_off = mat_off + 524288u + (size_t) r * 128u;
+    float* dst = is_up ? up : gate;
+
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const uint4* wqp = reinterpret_cast<const uint4*>(blob + q_off);
+        const uint4 q0 = wqp[0], q1 = wqp[1];
+        const float2 sz = __half22float2(reinterpret_cast<const __half2*>(blob + sz_off)[lane]);
+        int w0[8], w1[8];
+        imma_unpack_u4_32B(q0, q1, w0, w1);
+
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const block_q8_1* x = xq + (size_t) ent_tok[e] * 64 + 2 * lane;
+                const float s = warp_sum(imma_dot_u4_64_q8(w0, w1, sz, x, x + 1));
+                if (lane == 0) dst[(size_t) e * 512 + r] = s;
+            } else if (n == 2) {
+                const block_q8_1* xa = xq + (size_t) ent_tok[e]     * 64 + 2 * lane;
+                const block_q8_1* xb = xq + (size_t) ent_tok[e + 1] * 64 + 2 * lane;
+                const float sa = warp_sum(imma_dot_u4_64_q8(w0, w1, sz, xa, xa + 1));
+                const float sb = warp_sum(imma_dot_u4_64_q8(w0, w1, sz, xb, xb + 1));
+                if (lane == 0) dst[(size_t) e * 512 + r] = sa;
+                else if (lane == 1) dst[(size_t) (e + 1) * 512 + r] = sb;
+            } else {
+                float s[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c) {
+                    if (c < n) {
+                        const block_q8_1* xc = xq + (size_t) ent_tok[e + c] * 64 + 2 * lane;
+                        s[c] = warp_sum(imma_dot_u4_64_q8(w0, w1, sz, xc, xc + 1));
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && lane == c) dst[(size_t) (e + c) * 512 + r] = s[c];
+            }
+        }
+    }
+}
+
+// Loop-free native down decode: 8 sub-warp lanes/row = 8 groups of 64 weights (K=512), 32 rows/CTA.
+__global__ void __launch_bounds__(256) imma_u4_g64_dec_down_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq, float* __restrict__ out
+) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
+    const int t = threadIdx.x & 7;
+    if (r >= 2048) return;
+    constexpr size_t kDownOff = 1179648u;
+    const size_t q_off = kDownOff + (size_t) r * 256u + (size_t) t * 32u;
+    const size_t sz_off = kDownOff + 524288u + (size_t) r * 32u;
+
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const uint4* wqp = reinterpret_cast<const uint4*>(blob + q_off);
+        const uint4 q0 = wqp[0], q1 = wqp[1];
+        const float2 sz = __half22float2(reinterpret_cast<const __half2*>(blob + sz_off)[t]);
+        int w0[8], w1[8];
+        imma_unpack_u4_32B(q0, q1, w0, w1);
+
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const block_q8_1* x = hq + (size_t) e * 16 + 2 * t;
+                float s = imma_dot_u4_64_q8(w0, w1, sz, x, x + 1);
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+                if (t == 0) out[(size_t) ent_dst[e] * 2048 + r] = s;
+            } else if (n == 2) {
+                const block_q8_1* xa = hq + (size_t) e * 16 + 2 * t;
+                const block_q8_1* xb = hq + (size_t) (e + 1) * 16 + 2 * t;
+                float sa = imma_dot_u4_64_q8(w0, w1, sz, xa, xa + 1);
+                float sb = imma_dot_u4_64_q8(w0, w1, sz, xb, xb + 1);
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) {
+                    sa += __shfl_xor_sync(0xffffffffu, sa, o);
+                    sb += __shfl_xor_sync(0xffffffffu, sb, o);
+                }
+                if (t == 0) out[(size_t) ent_dst[e] * 2048 + r] = sa;
+                else if (t == 1) out[(size_t) ent_dst[e + 1] * 2048 + r] = sb;
+            } else {
+                float s[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c) {
+                    if (c < n) {
+                        const block_q8_1* xc = hq + (size_t) (e + c) * 16 + 2 * t;
+                        float v = imma_dot_u4_64_q8(w0, w1, sz, xc, xc + 1);
+#pragma unroll
+                        for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        s[c] = v;
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && t == c) out[(size_t) ent_dst[e + c] * 2048 + r] = s[c];
+            }
+        }
+    }
+}
+}  // namespace
+
 void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream) {
     if (f.gu_act == cpu::kNativeActF32) exl3_copy_rows(x, (float*) y, rows * f.n_embd, stream);
-    else quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
+    else if (ada_imma_u4_g64_dec_on() && f.gu_type == 40 && f.n_embd == 2048 && rows > 0) {
+        imma_fwht_2048_q8_1_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, rows);
+        check("imma_fwht_2048_q8_1");
+    } else quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
@@ -494,6 +771,23 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const NativeExpertLayout& Lg = Lh;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+    if constexpr (ACT == Act::Plain) {
+        if (ada_imma_u4_g64_dec_on() && L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 &&
+            L.n_embd == 2048 && L.n_ff == 512) {
+            if (g_exp_phase != 2) {
+                imma_u4_g64_dec_gu_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
+                check("native_expert_grouped/imma_gu");
+                imma_u4_g64_dec_swiglu_fwht_q8_kernel<<<(unsigned) cap_entries, 128, 0, s>>>(
+                    gate, up, grp_start, n_groups, hq);
+                check("native_expert_grouped/imma_swiglu");
+            }
+            if (g_exp_phase == 1) return;
+            const dim3 gd8((unsigned) (2048 / 32), (unsigned) gy);
+            imma_u4_g64_dec_down_kernel<<<gd8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+            check("native_expert_grouped/imma_down");
+            return;
+        }
+    }
     if (g_exp_phase != 2) {
     if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
