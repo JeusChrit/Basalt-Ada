@@ -423,7 +423,7 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
 inline bool ada_use_w4a8() {
     static const bool v = []() {
         const char* e = std::getenv("BASALT_ADA_W4A8");
-        return e && e[0] != '\0' && e[0] != '0';
+        return !(e && e[0] == '0');
     }();
     return v;
 }
