@@ -289,6 +289,22 @@ inline bool ada_imma_u4_g64_dec_on() {
     return v;
 }
 
+
+// Exact q8_1 store for rotated u4 decode: stores d * sum(q8) in ds.y to eliminate zp cancellation mismatch (+8 dB).
+__device__ __forceinline__ void imma_q8_1_store_exact(const float xi, block_q8_1* __restrict__ y, const long long i) {
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    int qsum = (int) q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
+    const long long ib = i / 32, iqs = i % 32;
+    y[ib].qs[iqs] = q;
+    if (iqs == 0) y[ib].ds = q8_1_ds(d, d * (float) qsum);
+}
+
 // Fused Rademacher H_2048 FWHT + q8_1_store (1 block of 512 threads per token, replaces quantize_q8_1_rows 1-for-1).
 __global__ void __launch_bounds__(512) imma_fwht_2048_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y,
                                                                   int64_t n_rows) {
@@ -334,7 +350,7 @@ __global__ void __launch_bounds__(512) imma_fwht_2048_q8_1_kernel(const float* _
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
         const int idx = (warp * 4 + b) * 32 + lane;
-        q8_1_store(smem[idx] * inv_s, y, (long long) row * 2048 + idx);
+        imma_q8_1_store_exact(smem[idx] * inv_s, y, (long long) row * 2048 + idx);
     }
 }
 
@@ -390,7 +406,7 @@ __global__ void __launch_bounds__(128) imma_u4_g64_dec_swiglu_fwht_q8_kernel(
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const int idx = (warp * 4 + b) * 32 + lane;
-            q8_1_store(smem[idx] * inv_s, hq, (long long) e * 512 + idx);
+            imma_q8_1_store_exact(smem[idx] * inv_s, hq, (long long) e * 512 + idx);
         }
         __syncthreads();
     }
@@ -402,11 +418,12 @@ __device__ __forceinline__ void imma_unpack_u4_32B(const uint4 q0, const uint4 q
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint32_t ev0 = a[i] & 0x0F0F0F0Fu, od0 = (a[i] >> 4) & 0x0F0F0F0Fu;
-        w0[2 * i + 0] = (int) __byte_perm(ev0, od0, 0x5140u);
-        w0[2 * i + 1] = (int) __byte_perm(ev0, od0, 0x7362u);
+        // Center u4 (0..15) -> s8 (-8..7) via zero-carry ((x + 0x78787878) ^ 0x80808080), cutting |zp| by 8.3x
+        w0[2 * i + 0] = (int) ((__byte_perm(ev0, od0, 0x5140u) + 0x78787878u) ^ 0x80808080u);
+        w0[2 * i + 1] = (int) ((__byte_perm(ev0, od0, 0x7362u) + 0x78787878u) ^ 0x80808080u);
         const uint32_t ev1 = b[i] & 0x0F0F0F0Fu, od1 = (b[i] >> 4) & 0x0F0F0F0Fu;
-        w1[2 * i + 0] = (int) __byte_perm(ev1, od1, 0x5140u);
-        w1[2 * i + 1] = (int) __byte_perm(ev1, od1, 0x7362u);
+        w1[2 * i + 0] = (int) ((__byte_perm(ev1, od1, 0x5140u) + 0x78787878u) ^ 0x80808080u);
+        w1[2 * i + 1] = (int) ((__byte_perm(ev1, od1, 0x7362u) + 0x78787878u) ^ 0x80808080u);
     }
 }
 
@@ -446,7 +463,8 @@ __global__ void __launch_bounds__(256) imma_u4_g64_dec_gu_kernel(
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         const uint4* wqp = reinterpret_cast<const uint4*>(blob + q_off);
         const uint4 q0 = wqp[0], q1 = wqp[1];
-        const float2 sz = __half22float2(reinterpret_cast<const __half2*>(blob + sz_off)[lane]);
+        float2 sz = __half22float2(reinterpret_cast<const __half2*>(blob + sz_off)[lane]);
+        sz.y = fmaf(8.0f, sz.x, sz.y);
         int w0[8], w1[8];
         imma_unpack_u4_32B(q0, q1, w0, w1);
 
@@ -500,7 +518,8 @@ __global__ void __launch_bounds__(256) imma_u4_g64_dec_down_kernel(
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         const uint4* wqp = reinterpret_cast<const uint4*>(blob + q_off);
         const uint4 q0 = wqp[0], q1 = wqp[1];
-        const float2 sz = __half22float2(reinterpret_cast<const __half2*>(blob + sz_off)[t]);
+        float2 sz = __half22float2(reinterpret_cast<const __half2*>(blob + sz_off)[t]);
+        sz.y = fmaf(8.0f, sz.x, sz.y);
         int w0[8], w1[8];
         imma_unpack_u4_32B(q0, q1, w0, w1);
 
