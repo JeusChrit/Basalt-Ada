@@ -437,6 +437,13 @@ inline bool ada_use_nvint4_rot() {
     }();
     return v;
 }
+inline bool ada_use_lm31_rot() {
+    static const bool v = []() {
+        const char* e = std::getenv("BASALT_ADA_LM31_ROT");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return v;
+}
 
 inline bool ada_use_imma_u4_g64() {
     static const bool v = []() {
@@ -903,33 +910,39 @@ __device__ __forceinline__ void w4a8_ue4m3x4(uint32_t sc4, float& s0, float& s1,
     s0 = f01.x; s1 = f01.y; s2 = f23.x; s3 = f23.y;
 }
 
-template <bool IS_NVFP4>
+// WMODE: 0=NVINT4 (-7..7), 1=NVFP4 (E2M1*2), 2=LM_31 (+/-{1,4,7,10,14,18,23,31})
+template <int WMODE>
 __device__ __forceinline__ int w4a8_dec_nib(uint32_t nib) {
-    if constexpr (IS_NVFP4) {
-        // Branchless register LUT for E2M1*2: {0,1,2,3,4,6,8,12} packed in 0xC8643210u.
+    if constexpr (WMODE == 1) {
         int pos = int((0xC8643210u >> ((nib & 7u) << 2)) & 0xFu);
+        return (nib & 8u) ? -pos : pos;
+    } else if constexpr (WMODE == 2) {
+        int pos = int(__byte_perm(0x0A070401u, 0x1F17120Eu, nib & 7u) & 0xFFu);
         return (nib & 8u) ? -pos : pos;
     } else {
         return int(int8_t((nib & 0xFu) << 4) >> 4);
     }
 }
 
-// Basalt 36 B layout (see checkpoint_experts.py:nvfp4_rows): low nibbles = k 0..7, high nibbles = k 8..15.
-template <bool IS_NVFP4>
+template <int WMODE>
 __device__ __forceinline__ uint32_t w4a8_unpack_lo4(uint32_t w32, int m8) {
-    int q0 = (w4a8_dec_nib<IS_NVFP4>(w32)       * m8 + 8) >> 4;
-    int q1 = (w4a8_dec_nib<IS_NVFP4>(w32 >> 8)  * m8 + 8) >> 4;
-    int q2 = (w4a8_dec_nib<IS_NVFP4>(w32 >> 16) * m8 + 8) >> 4;
-    int q3 = (w4a8_dec_nib<IS_NVFP4>(w32 >> 24) * m8 + 8) >> 4;
+    constexpr int SH = (WMODE == 2) ? 5 : 4;
+    constexpr int RD = (WMODE == 2) ? 16 : 8;
+    int q0 = (w4a8_dec_nib<WMODE>(w32)       * m8 + RD) >> SH;
+    int q1 = (w4a8_dec_nib<WMODE>(w32 >> 8)  * m8 + RD) >> SH;
+    int q2 = (w4a8_dec_nib<WMODE>(w32 >> 16) * m8 + RD) >> SH;
+    int q3 = (w4a8_dec_nib<WMODE>(w32 >> 24) * m8 + RD) >> SH;
     return (uint32_t(q0 & 0xFF)) | (uint32_t(q1 & 0xFF) << 8) |
            (uint32_t(q2 & 0xFF) << 16) | (uint32_t(q3 & 0xFF) << 24);
 }
-template <bool IS_NVFP4>
+template <int WMODE>
 __device__ __forceinline__ uint32_t w4a8_unpack_hi4(uint32_t w32, int m8) {
-    int q0 = (w4a8_dec_nib<IS_NVFP4>(w32 >> 4)  * m8 + 8) >> 4;
-    int q1 = (w4a8_dec_nib<IS_NVFP4>(w32 >> 12) * m8 + 8) >> 4;
-    int q2 = (w4a8_dec_nib<IS_NVFP4>(w32 >> 20) * m8 + 8) >> 4;
-    int q3 = (w4a8_dec_nib<IS_NVFP4>(w32 >> 28) * m8 + 8) >> 4;
+    constexpr int SH = (WMODE == 2) ? 5 : 4;
+    constexpr int RD = (WMODE == 2) ? 16 : 8;
+    int q0 = (w4a8_dec_nib<WMODE>(w32 >> 4)  * m8 + RD) >> SH;
+    int q1 = (w4a8_dec_nib<WMODE>(w32 >> 12) * m8 + RD) >> SH;
+    int q2 = (w4a8_dec_nib<WMODE>(w32 >> 20) * m8 + RD) >> SH;
+    int q3 = (w4a8_dec_nib<WMODE>(w32 >> 28) * m8 + RD) >> SH;
     return (uint32_t(q0 & 0xFF)) | (uint32_t(q1 & 0xFF) << 8) |
            (uint32_t(q2 & 0xFF) << 16) | (uint32_t(q3 & 0xFF) << 24);
 }
@@ -1021,7 +1034,7 @@ __global__ void w4a8_quant_s8_kernel(
         (uint32_t(q2 & 0xFF) << 16) | (uint32_t(q3 & 0xFF) << 24);
 }
 
-template <bool GATHER, bool SWIGLU, bool IS_NVFP4>
+template <bool GATHER, bool SWIGLU, int WMODE>
 __global__ __launch_bounds__(kAdaThreads, 2) void ada_w4a8_gemm_kernel(const AdaGemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kAdaBT];
@@ -1087,8 +1100,8 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_w4a8_gemm_kernel(const Ada
     const int b_soff0 = (b_row << 6) + ((((half_k << 1))     ^ ((b_row >> 1) & 3)) << 4);
     const int b_soff1 = (b_row << 6) + ((((half_k << 1) + 1) ^ ((b_row >> 1) & 3)) << 4);
 
-    constexpr float MULT_S = IS_NVFP4 ? 168.0f : 288.0f;
-    constexpr float INV_D  = IS_NVFP4 ? (1.0f / 21.0f) : (1.0f / 18.0f);
+    constexpr float MULT_S = (WMODE == 1) ? 168.0f : ((WMODE == 2) ? 128.0f : 288.0f);
+    constexpr float INV_D  = (WMODE == 1) ? (1.0f / 21.0f) : ((WMODE == 2) ? 0.25f : (1.0f / 18.0f));
 
     auto load_stage = [&](int kt, int st) {
         const int kb = kt << 6;
@@ -1124,15 +1137,15 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_w4a8_gemm_kernel(const Ada
         const uint32_t w0 = wptr[0], w1 = wptr[1], w2 = wptr[2], w3 = wptr[3];
 
         uint4 out0, out1;
-        out0.x = w4a8_unpack_lo4<IS_NVFP4>(w0, ma);
-        out0.y = w4a8_unpack_lo4<IS_NVFP4>(w1, ma);
-        out0.z = w4a8_unpack_hi4<IS_NVFP4>(w0, ma);
-        out0.w = w4a8_unpack_hi4<IS_NVFP4>(w1, ma);
+        out0.x = w4a8_unpack_lo4<WMODE>(w0, ma);
+        out0.y = w4a8_unpack_lo4<WMODE>(w1, ma);
+        out0.z = w4a8_unpack_hi4<WMODE>(w0, ma);
+        out0.w = w4a8_unpack_hi4<WMODE>(w1, ma);
 
-        out1.x = w4a8_unpack_lo4<IS_NVFP4>(w2, mb);
-        out1.y = w4a8_unpack_lo4<IS_NVFP4>(w3, mb);
-        out1.z = w4a8_unpack_hi4<IS_NVFP4>(w2, mb);
-        out1.w = w4a8_unpack_hi4<IS_NVFP4>(w3, mb);
+        out1.x = w4a8_unpack_lo4<WMODE>(w2, mb);
+        out1.y = w4a8_unpack_lo4<WMODE>(w3, mb);
+        out1.z = w4a8_unpack_hi4<WMODE>(w2, mb);
+        out1.w = w4a8_unpack_hi4<WMODE>(w3, mb);
 
         *reinterpret_cast<uint4*>(Bs + b_soff0) = out0;
         *reinterpret_cast<uint4*>(Bs + b_soff1) = out1;
@@ -1258,10 +1271,12 @@ inline void ensure_w4a8_smem(int dev) {
         ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kW4A8Smem), "w4a8 smem");
         ck(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100), "w4a8 carveout");
     };
-    opt(ada_w4a8_gemm_kernel<true, true, true>);
-    opt(ada_w4a8_gemm_kernel<false, false, true>);
-    opt(ada_w4a8_gemm_kernel<true, true, false>);
-    opt(ada_w4a8_gemm_kernel<false, false, false>);
+    opt(ada_w4a8_gemm_kernel<true, true, 1>);
+    opt(ada_w4a8_gemm_kernel<false, false, 1>);
+    opt(ada_w4a8_gemm_kernel<true, true, 0>);
+    opt(ada_w4a8_gemm_kernel<false, false, 0>);
+    opt(ada_w4a8_gemm_kernel<true, true, 2>);
+    opt(ada_w4a8_gemm_kernel<false, false, 2>);
     raised[dev].store(true, std::memory_order_release);
 }
 
@@ -1333,7 +1348,7 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
         return;
     }
     if (ada_use_w4a8() && cols == 2048) {
-        if (ada_use_nvint4_rot())
+        if (ada_use_nvint4_rot() || ada_use_lm31_rot())
             w4a8_quant_s8_kernel<2048, true, false><<<(unsigned) tokens, 512, 0, (cudaStream_t) stream>>>(
                 x, ld, nullptr, 0, static_cast<int8_t*>(a4), gs, tokens);
         else
@@ -1489,7 +1504,8 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
         int64_t maxr = 0;
         for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
         const cudaStream_t s = (cudaStream_t) stream;
-        const bool rot = ada_use_nvint4_rot();
+        const bool lm31 = ada_use_lm31_rot();
+        const bool rot = ada_use_nvint4_rot() || lm31;
         int dev = 0;
         ck(cudaGetDevice(&dev), "device");
         ensure_w4a8_smem(dev);
@@ -1506,8 +1522,9 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
         gu.bounds = g.bounds_dev + i0; gu.ids = g.ids;
         gu.dst_f16 = h_f16_buf - r0 * kFF; gu.ld_dst = kFF;
         gu.n = n; gu.w_cols = (int) kN; gu.half = (int) kFF;
-        if (rot) ada_w4a8_gemm_kernel<true, true, false><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
-        else     ada_w4a8_gemm_kernel<true, true, true> <<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        if (lm31)     ada_w4a8_gemm_kernel<true, true, 2><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        else if (rot) ada_w4a8_gemm_kernel<true, true, 0><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        else          ada_w4a8_gemm_kernel<true, true, 1><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
         ck(cudaGetLastError(), "re w4a8 gu");
 
         rebase(g.bounds_dev + i0, n, g.rel, stream);
@@ -1522,8 +1539,9 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
         dn.w_off = g.down_off; dn.a16 = static_cast<const uint16_t*>(g.a4h); dn.gs = g.gsh;
         dn.bounds = g.rel; dn.dst = g.dm + r0 * kN; dn.ld_dst = kN;
         dn.n = n; dn.w_cols = (int) kFF; dn.half = (int) (kN / 2);
-        if (rot) ada_w4a8_gemm_kernel<false, false, false><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
-        else     ada_w4a8_gemm_kernel<false, false, true> <<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        if (lm31)     ada_w4a8_gemm_kernel<false, false, 2><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        else if (rot) ada_w4a8_gemm_kernel<false, false, 0><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        else          ada_w4a8_gemm_kernel<false, false, 1><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
         ck(cudaGetLastError(), "re w4a8 dn");
         return;
     }
@@ -1582,7 +1600,7 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
         return;
     }
     if (ada_use_w4a8() && cols == 2048) {
-        if (ada_use_nvint4_rot())
+        if (ada_use_nvint4_rot() || ada_use_lm31_rot())
             w4a8_quant_s8_kernel<2048, true, true><<<(unsigned) tokens, 512, 0, (cudaStream_t) stream>>>(
                 x, ld, nullptr, 0, static_cast<int8_t*>(a4), gs, tokens);
         else
@@ -1669,7 +1687,8 @@ void run_batch(const Batch& b, void* stream) {
         return;
     }
     if (ada_use_w4a8() && kN == 2048 && kFF == 512 && b.h_bf16 && b.gsh) {
-        const bool rot = ada_use_nvint4_rot();
+        const bool lm31 = ada_use_lm31_rot();
+        const bool rot = ada_use_nvint4_rot() || lm31;
         ensure_w4a8_smem(dev);
 
         AdaGemmArgs gu{};
@@ -1679,8 +1698,9 @@ void run_batch(const Batch& b, void* stream) {
         gu.bounds = b.bounds; gu.blk_off = b.blk_off; gu.ids = b.ids;
         gu.dst_f16 = b.h_bf16; gu.ld_dst = kFF; gu.n = b.n; gu.w_cols = kN; gu.half = kFF;
         dim3 g_gu((unsigned) (2 * kFF / kAdaBR), (unsigned) blocks, 1);
-        if (rot) ada_w4a8_gemm_kernel<true, true, false><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
-        else     ada_w4a8_gemm_kernel<true, true, true> <<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        if (lm31)     ada_w4a8_gemm_kernel<true, true, 2><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        else if (rot) ada_w4a8_gemm_kernel<true, true, 0><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        else          ada_w4a8_gemm_kernel<true, true, 1><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
         ck(cudaGetLastError(), "ada w4a8 gu");
 
         if (rot) w4a8_quant_s8_kernel<512, true, true><<<(unsigned) b.total_rows, 128, 0, s>>>(
@@ -1695,8 +1715,9 @@ void run_batch(const Batch& b, void* stream) {
         dn.bounds = b.bounds; dn.blk_off = b.blk_off;
         dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN; dn.n = b.n; dn.w_cols = kFF; dn.half = kN / 2;
         dim3 g_dn((unsigned) (kN / kAdaBR), (unsigned) blocks, 1);
-        if (rot) ada_w4a8_gemm_kernel<false, false, false><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
-        else     ada_w4a8_gemm_kernel<false, false, true> <<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        if (lm31)     ada_w4a8_gemm_kernel<false, false, 2><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        else if (rot) ada_w4a8_gemm_kernel<false, false, 0><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        else          ada_w4a8_gemm_kernel<false, false, 1><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
         ck(cudaGetLastError(), "ada w4a8 dn");
         return;
     }

@@ -563,11 +563,185 @@ __global__ void __launch_bounds__(256) imma_u4_g64_dec_down_kernel(
         }
     }
 }
+
+inline bool ada_lm31_rot_dec_on() {
+    static const bool v = []() {
+#ifdef _MSC_VER
+        char* e = nullptr; size_t len = 0;
+        bool on = (_dupenv_s(&e, &len, "BASALT_ADA_LM31_ROT") == 0 && e != nullptr && e[0] != '\0' && e[0] != '0');
+        std::free(e); return on;
+#else
+        const char* e = std::getenv("BASALT_ADA_LM31_ROT");
+        return e && e[0] != '\0' && e[0] != '0';
+#endif
+    }();
+    return v;
+}
+
+__device__ __forceinline__ int lm31_dec4_lo(uint32_t w32) {
+    const uint32_t sel = (w32 & 7u) | (((w32 >> 8) & 7u) << 4) | (((w32 >> 16) & 7u) << 8) | (((w32 >> 24) & 7u) << 12);
+    const uint32_t mags = __byte_perm(0x0A070401u, 0x1F17120Eu, sel);
+    const uint32_t s_lsb = (w32 >> 3) & 0x01010101u;
+    return (int) ((mags ^ (s_lsb * 0xFFu)) + s_lsb);
+}
+__device__ __forceinline__ int lm31_dec4_hi(uint32_t w32) {
+    const uint32_t sel = ((w32 >> 4) & 7u) | (((w32 >> 12) & 7u) << 4) | (((w32 >> 20) & 7u) << 8) | (((w32 >> 28) & 7u) << 12);
+    const uint32_t mags = __byte_perm(0x0A070401u, 0x1F17120Eu, sel);
+    const uint32_t s_lsb = (w32 >> 7) & 0x01010101u;
+    return (int) ((mags ^ (s_lsb * 0xFFu)) + s_lsb);
+}
+
+__device__ __forceinline__ void lm31_unpack_block(const uint8_t* __restrict__ blk, int (&q)[4][4], float (&sc)[4]) {
+    uint32_t sc4;
+    memcpy(&sc4, blk, 4);
+    sc4 &= 0x7F7F7F7Fu;
+    uint16_t lo = uint16_t(sc4 & 0xFFFFu), hi = uint16_t(sc4 >> 16);
+    uint32_t h0, h1;
+    asm("{ .reg .b32 z; mov.b32 z, 0; cvt.rn.f16x2.e4m3x2 %0, %1; max.f16x2 %0, %0, z; }" : "=r"(h0) : "h"(lo));
+    asm("{ .reg .b32 z; mov.b32 z, 0; cvt.rn.f16x2.e4m3x2 %0, %1; max.f16x2 %0, %0, z; }" : "=r"(h1) : "h"(hi));
+    float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    sc[0] = f01.x; sc[1] = f01.y; sc[2] = f23.x; sc[3] = f23.y;
+#pragma unroll
+    for (int sb = 0; sb < 4; ++sb) {
+        uint32_t w0, w1;
+        memcpy(&w0, blk + 4 + sb * 8, 4);
+        memcpy(&w1, blk + 4 + sb * 8 + 4, 4);
+        q[sb][0] = lm31_dec4_lo(w0);
+        q[sb][1] = lm31_dec4_lo(w1);
+        q[sb][2] = lm31_dec4_hi(w0);
+        q[sb][3] = lm31_dec4_hi(w1);
+    }
+}
+
+__device__ __forceinline__ float lm31_dot_64_q8(const int (&q)[4][4], const float (&sc)[4],
+                                                 const block_q8_1* __restrict__ y0,
+                                                 const block_q8_1* __restrict__ y1) {
+    int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s0 = ggml_cuda_dp4a(q[0][j], get_int_b4(y0->qs, j),     s0);
+        s1 = ggml_cuda_dp4a(q[1][j], get_int_b4(y0->qs, j + 4), s1);
+        s2 = ggml_cuda_dp4a(q[2][j], get_int_b4(y1->qs, j),     s2);
+        s3 = ggml_cuda_dp4a(q[3][j], get_int_b4(y1->qs, j + 4), s3);
+    }
+    const float d0 = __low2float(y0->ds), d1 = __low2float(y1->ds);
+    return fmaf(d0, fmaf(sc[0], (float) s0, sc[1] * (float) s1),
+                d1 * fmaf(sc[2], (float) s2, sc[3] * (float) s3));
+}
+
+__global__ void __launch_bounds__(256) lm31_b16_dec_gu_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, float* __restrict__ gate, float* __restrict__ up
+) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= 1024) return;
+    const bool is_up = row >= 512;
+    const int r = is_up ? row - 512 : row;
+    const size_t blk_off = (is_up ? 589824u : 0u) + (size_t) r * 1152u + (size_t) lane * 36u;
+    float* dst = is_up ? up : gate;
+
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const float gs = reinterpret_cast<const float*>(blob + 1769472u)[is_up ? 1 : 0];
+        int q[4][4]; float sc[4];
+        lm31_unpack_block(blob + blk_off, q, sc);
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const block_q8_1* x = xq + (size_t) ent_tok[e] * 64 + 2 * lane;
+                const float s = warp_sum(lm31_dot_64_q8(q, sc, x, x + 1)) * gs;
+                if (lane == 0) dst[(size_t) e * 512 + r] = s;
+            } else if (n == 2) {
+                const block_q8_1* xa = xq + (size_t) ent_tok[e]     * 64 + 2 * lane;
+                const block_q8_1* xb = xq + (size_t) ent_tok[e + 1] * 64 + 2 * lane;
+                const float sa = warp_sum(lm31_dot_64_q8(q, sc, xa, xa + 1)) * gs;
+                const float sb = warp_sum(lm31_dot_64_q8(q, sc, xb, xb + 1)) * gs;
+                if (lane == 0) dst[(size_t) e * 512 + r] = sa;
+                else if (lane == 1) dst[(size_t) (e + 1) * 512 + r] = sb;
+            } else {
+                float s[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) {
+                        const block_q8_1* xc = xq + (size_t) ent_tok[e + c] * 64 + 2 * lane;
+                        s[c] = warp_sum(lm31_dot_64_q8(q, sc, xc, xc + 1)) * gs;
+                    }
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && lane == c) dst[(size_t) (e + c) * 512 + r] = s[c];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) lm31_b16_dec_down_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq, float* __restrict__ out
+) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
+    const int t = threadIdx.x & 7;
+    if (r >= 2048) return;
+    const size_t blk_off = 1179648u + (size_t) r * 288u + (size_t) t * 36u;
+
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const float gs = reinterpret_cast<const float*>(blob + 1769472u)[2];
+        int q[4][4]; float sc[4];
+        lm31_unpack_block(blob + blk_off, q, sc);
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const block_q8_1* x = hq + (size_t) e * 16 + 2 * t;
+                float s = lm31_dot_64_q8(q, sc, x, x + 1);
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+                if (t == 0) out[(size_t) ent_dst[e] * 2048 + r] = s * gs;
+            } else if (n == 2) {
+                const block_q8_1* xa = hq + (size_t) e * 16 + 2 * t;
+                const block_q8_1* xb = hq + (size_t) (e + 1) * 16 + 2 * t;
+                float sa = lm31_dot_64_q8(q, sc, xa, xa + 1);
+                float sb = lm31_dot_64_q8(q, sc, xb, xb + 1);
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) {
+                    sa += __shfl_xor_sync(0xffffffffu, sa, o);
+                    sb += __shfl_xor_sync(0xffffffffu, sb, o);
+                }
+                if (t == 0) out[(size_t) ent_dst[e] * 2048 + r] = sa * gs;
+                else if (t == 1) out[(size_t) ent_dst[e + 1] * 2048 + r] = sb * gs;
+            } else {
+                float s[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) {
+                        const block_q8_1* xc = hq + (size_t) (e + c) * 16 + 2 * t;
+                        float v = lm31_dot_64_q8(q, sc, xc, xc + 1);
+#pragma unroll
+                        for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        s[c] = v * gs;
+                    }
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && t == c) out[(size_t) ent_dst[e + c] * 2048 + r] = s[c];
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream) {
     if (f.gu_act == cpu::kNativeActF32) exl3_copy_rows(x, (float*) y, rows * f.n_embd, stream);
-    else if (ada_imma_u4_g64_dec_on() && f.gu_type == 40 && f.n_embd == 2048 && rows > 0) {
+    else if ((ada_imma_u4_g64_dec_on() || ada_lm31_rot_dec_on()) && f.gu_type == 40 && f.n_embd == 2048 && rows > 0) {
         imma_fwht_2048_q8_1_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, rows);
         check("imma_fwht_2048_q8_1");
     } else quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
@@ -791,6 +965,21 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const NativeExpertLayout& Lg = Lh;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if constexpr (ACT == Act::Plain) {
+        if (ada_lm31_rot_dec_on() && L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 &&
+            L.n_embd == 2048 && L.n_ff == 512) {
+            if (g_exp_phase != 2) {
+                lm31_b16_dec_gu_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
+                check("native_expert_grouped/lm31_gu");
+                imma_u4_g64_dec_swiglu_fwht_q8_kernel<<<(unsigned) cap_entries, 128, 0, s>>>(
+                    gate, up, grp_start, n_groups, hq);
+                check("native_expert_grouped/lm31_swiglu");
+            }
+            if (g_exp_phase == 1) return;
+            const dim3 gd8((unsigned) (2048 / 32), (unsigned) gy);
+            lm31_b16_dec_down_kernel<<<gd8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+            check("native_expert_grouped/lm31_down");
+            return;
+        }
         if (ada_imma_u4_g64_dec_on() && L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 &&
             L.n_embd == 2048 && L.n_ff == 512) {
             if (g_exp_phase != 2) {

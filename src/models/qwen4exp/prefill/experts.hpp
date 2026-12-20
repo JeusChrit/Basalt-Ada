@@ -34,7 +34,7 @@ inline bool ada_nvint4_rot_enabled() {
             return e && e[0] != '\0' && e[0] != '0';
 #endif
         };
-        return check("BASALT_ADA_NVINT4_ROT") || check("BASALT_ADA_IMMA_U4_G64");
+        return check("BASALT_ADA_NVINT4_ROT") || check("BASALT_ADA_IMMA_U4_G64") || check("BASALT_ADA_LM31_ROT");
     }();
     return v;
 }
