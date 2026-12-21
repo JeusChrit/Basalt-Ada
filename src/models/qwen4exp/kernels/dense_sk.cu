@@ -383,6 +383,10 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
         }
         return;
     }
+    if (ncols >= 4 && ncols <= 8 && n0 % 64 == 0 && n1 % 64 == 0) {
+        launch_mma<CH, 32, 8, 2, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        return;
+    }
     const int full = ncols / 8, rest = ncols % 8;
     if (full > 0) launch_sk<8, CH>(full, w0, y0, n0, w1, y1, n1, x, s);
     if (rest == 0) return;
