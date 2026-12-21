@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 110" width="520" height="110">
+  <defs>
+    <linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#76B900"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <polygon points="56,14 92,35 92,77 56,98 20,77 20,35" fill="none" stroke="url(#g1)" stroke-width="5"/>
+  <polygon points="56,28 79,41 79,69 56,82 33,69 33,41" fill="url(#g1)" opacity="0.22"/>
+  <path d="M44 70 L56 38 L68 70 M48 60 L64 60" fill="none" stroke="#F8FAFC" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="114" y="67" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="52" font-weight="800" letter-spacing="1.5" fill="#F8FAFC">ADABESS</text>
+  <text x="116" y="92" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="14" font-weight="600" letter-spacing="2.2" fill="#94A3B8">ADA LOVELACE &#183; SM_89 &#183; IMMA + LM31</text>
+</svg>
