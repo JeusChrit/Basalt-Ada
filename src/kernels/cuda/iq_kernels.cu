@@ -181,7 +181,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
-        case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
+        case 40: case 48: case 49: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 46: return (size_t) (n / 128) * sizeof(block_mxfp8);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: return 0;
@@ -741,7 +741,7 @@ __global__ void __launch_bounds__(256) lm31_b16_dec_down_kernel(
 
 void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream) {
     if (f.gu_act == cpu::kNativeActF32) exl3_copy_rows(x, (float*) y, rows * f.n_embd, stream);
-    else if ((ada_imma_u4_g64_dec_on() || ada_lm31_rot_dec_on()) && f.gu_type == 40 && f.n_embd == 2048 && rows > 0) {
+    else if ((f.gu_type == 48 || f.gu_type == 49 || ((ada_imma_u4_g64_dec_on() || ada_lm31_rot_dec_on()) && f.gu_type == 40)) && f.n_embd == 2048 && rows > 0) {
         imma_fwht_2048_q8_1_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, rows);
         check("imma_fwht_2048_q8_1");
     } else quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
@@ -795,7 +795,7 @@ void native_expert_gateless(NativeExpertLayout& L, float cap) {
 }
 
 uint64_t native_expert_stride(int type, uint64_t blob) {
-    const uint64_t block = type == 8 ? 34 : type == 40 ? 36 : type == 46 ? 132 : 1;   // Q8_0, NVFP4, MXFP8
+    const uint64_t block = type == 8 ? 34 : (type == 40 || type == 48 || type == 49) ? 36 : type == 46 ? 132 : 1;   // Q8_0, NVFP4/LM31/IMMA, MXFP8
     uint64_t a = block, b = 16;
     while (b) {
         const uint64_t t = a % b;
@@ -965,7 +965,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const NativeExpertLayout& Lg = Lh;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if constexpr (ACT == Act::Plain) {
-        if (ada_lm31_rot_dec_on() && L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 &&
+        if (((L.gu_type == 48 && L.up_type == 48 && L.d_type == 48) ||
+             (ada_lm31_rot_dec_on() && L.gu_type == 40 && L.up_type == 40 && L.d_type == 40)) &&
             L.n_embd == 2048 && L.n_ff == 512) {
             if (g_exp_phase != 2) {
                 lm31_b16_dec_gu_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
@@ -980,7 +981,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
             check("native_expert_grouped/lm31_down");
             return;
         }
-        if (ada_imma_u4_g64_dec_on() && L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 &&
+        if (((L.gu_type == 49 && L.up_type == 49 && L.d_type == 49) ||
+             (ada_imma_u4_g64_dec_on() && L.gu_type == 40 && L.up_type == 40 && L.d_type == 40)) &&
             L.n_embd == 2048 && L.n_ff == 512) {
             if (g_exp_phase != 2) {
                 imma_u4_g64_dec_gu_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);

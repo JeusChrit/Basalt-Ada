@@ -71,13 +71,19 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 /// The blob carries one FP32 {gate, up, down, 0} tail. Only NVFP4 projections use their scale.
 inline constexpr size_t kNvfp4Tail = 16;
 
+constexpr bool is_ada_fp4_type(int t) noexcept {
+    return t == GGML_TYPE_NVFP4 || t == GGML_TYPE_LM31_ROT || t == GGML_TYPE_IMMA_U4_G64;
+}
+
 constexpr size_t native_scale_bytes(int gu, int down) noexcept {
-    return gu == GGML_TYPE_NVFP4 || down == GGML_TYPE_NVFP4 ? kNvfp4Tail : 0;
+    return is_ada_fp4_type(gu) || is_ada_fp4_type(down) ? kNvfp4Tail : 0;
 }
 
 /// Gate and up share their activation format. A Q8_0 projection can coexist with a scaled NVFP4 projection.
 constexpr bool native_scales_supported(int gu, int up, int down) noexcept {
-    if (!native_scale_bytes(gu, down)) return up != GGML_TYPE_NVFP4;
+    if (gu == GGML_TYPE_LM31_ROT || gu == GGML_TYPE_IMMA_U4_G64)
+        return (up < 0 || up == gu) && down == gu;
+    if (!native_scale_bytes(gu, down)) return !is_ada_fp4_type(up);
     return (up < 0 || up == gu) && (gu == GGML_TYPE_NVFP4 || gu == GGML_TYPE_Q8_0) &&
            (down == GGML_TYPE_NVFP4 || down == GGML_TYPE_Q8_0);
 }

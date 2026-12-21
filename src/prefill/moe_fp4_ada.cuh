@@ -1329,9 +1329,11 @@ void quantize_f16(const uint16_t* x, const int32_t*, const int32_t*, int, void* 
         ck(cudaGetLastError(), "quantize_f16 scales");
     }
 }
-void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, bool) {
+void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, bool, int fmt) {
     if (tokens <= 0) return;
-    if (ada_use_imma_u4_g64() && cols == 2048) {
+    const bool use_imma = (fmt == 49) || (fmt == 40 && ada_use_imma_u4_g64());
+    const bool use_lm31 = (fmt == 48) || (fmt == 40 && ada_use_lm31_rot());
+    if (use_imma && cols == 2048) {
         uint8_t* aq = static_cast<uint8_t*>(a4);
         float2* asz = reinterpret_cast<float2*>(aq + (size_t) tokens * 1024);
         const unsigned qblk = (unsigned) std::min<int64_t>(tokens, 2048);
@@ -1347,8 +1349,8 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
         ck(cudaGetLastError(), "quantize tokens imma u4");
         return;
     }
-    if (ada_use_w4a8() && cols == 2048) {
-        if (ada_use_nvint4_rot() || ada_use_lm31_rot())
+    if ((ada_use_w4a8() || use_lm31) && cols == 2048) {
+        if (use_lm31 || (fmt == 40 && ada_use_nvint4_rot()))
             w4a8_quant_s8_kernel<2048, true, false><<<(unsigned) tokens, 512, 0, (cudaStream_t) stream>>>(
                 x, ld, nullptr, 0, static_cast<int8_t*>(a4), gs, tokens);
         else
@@ -1448,7 +1450,9 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
 }
 void run_experts(const Group& g, int i0, int n, void* stream) {
     const int64_t kN = g.n_embd > 0 ? g.n_embd : 2560, kFF = g.ff > 0 ? g.ff : 640;
-    if (ada_use_imma_u4_g64() && kN == 2048 && kFF == 512) {
+    const bool use_imma = (g.fmt == 49) || (g.fmt == 40 && ada_use_imma_u4_g64());
+    const bool use_lm31 = (g.fmt == 48) || (g.fmt == 40 && ada_use_lm31_rot());
+    if (use_imma && kN == 2048 && kFF == 512) {
         const int32_t* bh = g.bounds_host + i0;
         const int64_t r0 = bh[0], nr = bh[n] - r0;
         if (nr <= 0) return;
@@ -1497,15 +1501,15 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
         ck(cudaGetLastError(), "re imma u4 dn");
         return;
     }
-    if (ada_use_w4a8() && kN == 2048 && kFF == 512) {
+    if ((ada_use_w4a8() || use_lm31) && kN == 2048 && kFF == 512) {
         const int32_t* bh = g.bounds_host + i0;
         const int64_t r0 = bh[0], nr = bh[n] - r0;
         if (nr <= 0) return;
         int64_t maxr = 0;
         for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
         const cudaStream_t s = (cudaStream_t) stream;
-        const bool lm31 = ada_use_lm31_rot();
-        const bool rot = ada_use_nvint4_rot() || lm31;
+        const bool lm31 = use_lm31;
+        const bool rot = lm31 || (g.fmt == 40 && ada_use_nvint4_rot());
         int dev = 0;
         ck(cudaGetDevice(&dev), "device");
         ensure_w4a8_smem(dev);
@@ -1581,9 +1585,11 @@ bool tma_fits(int n_embd, int ff) {
     return n_embd > 0 && ff > 0 && (2 * ff) % kAdaBR == 0 && n_embd % kAdaBR == 0 &&
            n_embd % kAdaBK == 0 && ff % kAdaBK == 0;
 }
-void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, int fmt) {
     if (tokens <= 0) return;
-    if (ada_use_imma_u4_g64() && cols == 2048) {
+    const bool use_imma = (fmt == 49) || (fmt == 40 && ada_use_imma_u4_g64());
+    const bool use_lm31 = (fmt == 48) || (fmt == 40 && ada_use_lm31_rot());
+    if (use_imma && cols == 2048) {
         uint8_t* aq = static_cast<uint8_t*>(a4);
         float2* asz = reinterpret_cast<float2*>(aq + (size_t) tokens * 1024);
         const unsigned qblk = (unsigned) std::min<int64_t>(tokens, 2048);
@@ -1599,8 +1605,8 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
         ck(cudaGetLastError(), "quantize tokens f16 imma u4");
         return;
     }
-    if (ada_use_w4a8() && cols == 2048) {
-        if (ada_use_nvint4_rot() || ada_use_lm31_rot())
+    if ((ada_use_w4a8() || use_lm31) && cols == 2048) {
+        if (use_lm31 || (fmt == 40 && ada_use_nvint4_rot()))
             w4a8_quant_s8_kernel<2048, true, true><<<(unsigned) tokens, 512, 0, (cudaStream_t) stream>>>(
                 x, ld, nullptr, 0, static_cast<int8_t*>(a4), gs, tokens);
         else
@@ -1648,7 +1654,9 @@ void run_batch(const Batch& b, void* stream) {
     const int64_t blocks = max_blocks(b.total_rows, b.n);
     const cudaStream_t s = (cudaStream_t) stream;
 
-    if (ada_use_imma_u4_g64() && kN == 2048 && kFF == 512 && b.h_bf16 && b.tile_off) {
+    const bool use_imma = (b.fmt == 49) || (b.fmt == 40 && ada_use_imma_u4_g64());
+    const bool use_lm31 = (b.fmt == 48) || (b.fmt == 40 && ada_use_lm31_rot());
+    if (use_imma && kN == 2048 && kFF == 512 && b.h_bf16 && b.tile_off) {
         ensure_imma_u4_g64_smem(dev);
         const int64_t tiles64 = (b.total_rows + kImmaG64BM - 1) / kImmaG64BM + b.n;
         const uint8_t* aqx = static_cast<const uint8_t*>(b.a4x);
@@ -1686,9 +1694,9 @@ void run_batch(const Batch& b, void* stream) {
         ck(cudaGetLastError(), "ada imma u4 dn");
         return;
     }
-    if (ada_use_w4a8() && kN == 2048 && kFF == 512 && b.h_bf16 && b.gsh) {
-        const bool lm31 = ada_use_lm31_rot();
-        const bool rot = ada_use_nvint4_rot() || lm31;
+    if ((ada_use_w4a8() || use_lm31) && kN == 2048 && kFF == 512 && b.h_bf16 && b.gsh) {
+        const bool lm31 = use_lm31;
+        const bool rot = lm31 || (b.fmt == 40 && ada_use_nvint4_rot());
         ensure_w4a8_smem(dev);
 
         AdaGemmArgs gu{};

@@ -49,9 +49,9 @@ size_t token_bytes(int64_t tokens, int64_t cols);
 /// Rounds each of `tokens` rows of x (`ld` floats apart) to FP4 once, into the token planes `a4` and the token scales
 /// gs[tokens]: the same codes and scales quantize() gives every row that reads that token.
 void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
-                     bool two = false);
+                     bool two = false, int fmt = 40);
 /// quantize_tokens (one term) from FP16 rows (uint16_t bits, `ld` values apart).
-void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream);
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, int fmt = 40);
 
 /// n experts' products: expert j's matrix [w_rows, w_cols] of NVFP4 blocks starts at blob[j] + w_off; its rows
 /// [bounds[j], bounds[j+1]) of the planes go to dst rows of the same indices (dst + row * ld_dst).  The result is the
@@ -117,6 +117,7 @@ struct Group {
     float* gsh = nullptr;
     int32_t *toh = nullptr, *rel = nullptr; ///< kMaxExperts + 1 entries each
     int n_embd = 0, ff = 0;                 ///< the expert's input and intermediate widths (the caller's)
+    int fmt = 40;                           ///< 40=NVFP4, 48=LM31_ROT, 49=IMMA_U4_G64
 };
 /// Runs consecutive experts [i0, i0 + n) of the group (n >= 1): rows of `bounds_host` rows [i0, i0 + n].
 void run_experts(const Group& g, int i0, int n, void* stream);
@@ -153,6 +154,7 @@ struct Batch {
     /// Widths the TMA kernels take (tma_fits): the down product leaves BF16 rows in dm16 when set, else FP32 rows
     /// in dm.
     uint16_t* dm16 = nullptr;
+    int fmt = 40;                           ///< 40=NVFP4, 48=LM31_ROT, 49=IMMA_U4_G64
 };
 /// Whether run_batch is supported on this CUDA architecture (sm_100+; sm_89 uses run_group).
 bool batch_supported();

@@ -108,6 +108,10 @@ inline const char* ggml_type_name(uint32_t t) {
         return "NVFP4_PLANES";
     case 46:
         return "MXFP8";
+    case 48:
+        return "LM31_ROT";
+    case 49:
+        return "IMMA_U4_G64";
     // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
     case 162:
         return "EXL3_1";
@@ -280,6 +284,8 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         bytes = 17;
         return true;
     case 40:   // NVFP4
+    case 48:   // LM31_ROT (B=16 rotated Lloyd-Max 31)
+    case 49:   // IMMA_U4_G64 (G=64 rotated asymmetric u4)
         elems = 64;
         bytes = 36;
         return true;

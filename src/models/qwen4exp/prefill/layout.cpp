@@ -194,6 +194,14 @@ const MmqPlan& mmq_plan() {
                 p.mx8_any = true;
                 continue;
             }
+            if (lay.native && (gt == GGML_TYPE_LM31_ROT || gt == GGML_TYPE_IMMA_U4_G64) && ut == gt && dt == gt &&
+                lay.fmt[(size_t) l].n_embd == plan_n && lay.fmt[(size_t) l].n_ff == plan_ff) {
+                p.layer[(size_t) l] = 1;
+                p.any = true;
+                p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, plan_ff, plan_n));
+                p.d_max = std::max(p.d_max, mmq::matrix_bytes(GGML_TYPE_NVFP4, plan_n, plan_ff));
+                continue;
+            }
             if (!on) {   // no MMQ build: the FP16 path
                 p.fallback = true;
                 continue;
@@ -236,7 +244,7 @@ bool fp4_pack() {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         if (!lay.native) return false;
         for (const auto& f : lay.fmt)
-            if (f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) return true;
+            if (basalt::kernels::cpu::is_ada_fp4_type(f.gu_type) && f.d_type == f.gu_type && f.tail != 0) return true;
         return false;
     }();
     return any;
@@ -255,8 +263,8 @@ bool fp4_every_layer() {
         const MmqPlan& mp = mmq_plan();
         if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
         for (size_t l = 0; l < lay.fmt.size(); ++l)
-            if (!mp.layer[l] || lay.fmt[l].gu_type != GGML_TYPE_NVFP4 || lay.fmt[l].d_type != GGML_TYPE_NVFP4 ||
-                lay.fmt[l].tail == 0)
+            if (!mp.layer[l] || !basalt::kernels::cpu::is_ada_fp4_type(lay.fmt[l].gu_type) ||
+                lay.fmt[l].d_type != lay.fmt[l].gu_type || lay.fmt[l].tail == 0)
                 return false;
         return true;
     }();

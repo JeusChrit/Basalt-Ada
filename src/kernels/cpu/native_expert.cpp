@@ -243,6 +243,31 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         }
         return true;
     }
+    if (gu_type == GGML_TYPE_LM31_ROT || gu_type == GGML_TYPE_IMMA_U4_G64 ||
+        d_type == GGML_TYPE_LM31_ROT || d_type == GGML_TYPE_IMMA_U4_G64) {
+        if (up_type != gu_type || d_type != gu_type) {
+            err = "native experts: Ada rotated type " + std::to_string(gu_type) + " requires uniform gate/up/down";
+            return false;
+        }
+        if (n_embd <= 0 || n_ff <= 0 || n_embd % 64 != 0 || n_ff % 64 != 0) {
+            err = "native experts: Ada rotated expert geometry must be multiples of 64";
+            return false;
+        }
+        f.gu_type = f.up_type = f.d_type = gu_type;
+        f.gu_act = f.d_act = GGML_TYPE_Q8_0;
+        f.n_embd = n_embd; f.n_ff = f.n_ffk = n_ff;
+        f.swiglu_limit = swiglu_limit > 0.f ? swiglu_limit : 0.f;
+        f.gate_softcap = f.up_softcap = 0.f;
+        f.gu_row = f.up_row = (size_t) (n_embd / 64) * 36;
+        f.d_row = (size_t) (n_ff / 64) * 36;
+        f.up_off = f.gu_row * (size_t) n_ff;
+        f.down_off = 2 * f.up_off;
+        f.tail = kNvfp4Tail;
+        f.bytes = f.down_off + f.d_row * (size_t) n_embd + f.tail;
+        f.act_bytes = ggml_row_size(GGML_TYPE_Q8_0, n_embd);
+        f.h_bytes = ggml_row_size(GGML_TYPE_Q8_0, n_ff);
+        return f.act_bytes <= kNativeActBytes && f.h_bytes <= kNativeHBytes;
+    }
     const ggml_type_traits_cpu* tg = traits(gu_type);
     const ggml_type_traits_cpu* tu = traits(up_type);
     const ggml_type_traits_cpu* td = traits(d_type);

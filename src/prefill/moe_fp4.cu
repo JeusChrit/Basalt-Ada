@@ -93,7 +93,7 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
     ck(cudaGetLastError(), "quantize_f16");
 }
 
-void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, int) {
     if (tokens <= 0) return;
     const unsigned grid = (unsigned) ((tokens + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;

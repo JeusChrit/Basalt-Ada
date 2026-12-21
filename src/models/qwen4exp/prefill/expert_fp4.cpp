@@ -15,12 +15,14 @@ using namespace detail;
 bool Prefill::Run::Chunk::Experts::fp4_fused() {
     if (static bool said = false; !said) {
         said = true;
-        basalt::log::info("basalt", "prompt experts on the fused flat NVFP4 kernels (GPU-grouped)");
+        const char* tag = mmq_gt == GGML_TYPE_LM31_ROT ? "LM31_ROT (type 48)"
+                        : mmq_gt == GGML_TYPE_IMMA_U4_G64 ? "IMMA_U4_G64 (type 49)" : "NVFP4 (type 40)";
+        basalt::log::info("basalt", "prompt experts on the fused flat %s kernels (GPU-grouped)", tag);
     }
     const int E = (int) m.g->n_expert;
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
-    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
-    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
+    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs, false, mmq_gt);
+    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs, mmq_gt);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
@@ -70,7 +72,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.a4h = fp.a4h;
         b.gsh = fp.gsh;
         b.dm = m.Dm;
-        b.n_embd = (int) N; b.ff = (int) FF;
+        b.n_embd = (int) N; b.ff = (int) FF; b.fmt = mmq_gt;
         if (tma) b.dm16 = reinterpret_cast<uint16_t*>(m.Dm);
         if (k > k0) {
             wait_issued(k - 1);
@@ -104,7 +106,7 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.down_off = lay.fmt[(size_t) l].down_off;
     fg.tail_off = lay.fmt[(size_t) l].bytes - lay.fmt[(size_t) l].tail;
     fg.h = m.H; fg.dm = m.Dm;
-    fg.n_embd = (int) N; fg.ff = (int) FF;
+    fg.n_embd = (int) N; fg.ff = (int) FF; fg.fmt = mmq_gt;
     fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
