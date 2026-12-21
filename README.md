@@ -1,182 +1,97 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-ada-lockup-dark.png"><img src="assets/basalt-ada-lockup-light.png" alt="Basalt-Ada" width="460"></picture></p>
-
-**Basalt-Ada** is the NVIDIA Ada Lovelace (`sm_89`) fork of [Basalt v0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0). It runs **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5** locally on Linux and Windows x64. The main GPU must be an Ada Lovelace card (RTX 40-series). Mixture-of-experts models can keep additional experts in system RAM or on peer GPUs (including `-DPEER_AMPERE=ON` for `sm_86` peers). The server speaks the OpenAI and Anthropic APIs.
-
-<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt-Ada web UI while a reply streams" width="720"></p>
-
-Fork issues and pull requests: [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). Upstream project: [basaltllm.com](https://basaltllm.com) and [Discord](https://discord.gg/HMakYWw9G6).
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/adabess-lockup-dark.svg"><img src="assets/adabess-lockup-light.svg" alt="Adabess" width="460"></picture></p>
 
 <p align="center">
-  <a href="https://github.com/sponsors/KurrynDev13"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/kurryndev13"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/RhymnoOrioque"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
+  High-throughput <strong>NVIDIA Ada Lovelace (<code>sm_89</code>)</strong> engine &amp; custom 4-bit quantization formats for <a href="https://github.com/jesdga95/basalt">Basalt</a> (rebased on <a href="https://github.com/KurrynDev13/Basalt-Ada">Basalt-Ada v0.10.0</a>).
 </p>
 
-## What Basalt-Ada Adds Over Upstream
+**Adabess** unlocks Ada's full **`IMMA.S8` (`660-780 TOPS`)** and **`IMMA.S4` (`1,321-1,561 TOPS`)** integer Tensor Cores on RTX 40-series GPUs &mdash; delivering **`+31% to +51%` faster prefill**, **`-511 MiB` lower 16K scratch VRAM**, faster speculative decode, and two auto-detected native `.basalt` 4-bit formats (**`type 48` `LM31_ROT`** beating official `NVFP4` &amp; consumer Blackwell on BF16 KLD, and **`type 49` `IMMA_U4_G64`** running native `IMMA.16864`).
 
-- **Native `sm_89` CUDA kernels:** `hc_fused` `cp.async` fast paths, NVFP4/MXFP8/MMQ prefill, wide `Q8_0`/`Q6_K`/`Q5_K`/`Q4_K` decode, `Q6_K` AVX2 CPU offload, and `Q4_1`/`Q4_0` PLE table decode.
-- **Hybrid `k8v4` paged KV streaming:** `--kv k8v4 --kv-resident` to fit long context on 8 GB to 16 GB cards.
-- **MTP expert LRU cache:** RAM-backed MTP experts with a hot VRAM LRU cache on `<= 16 GiB` GPUs.
-- **Memory trim (`POST /v1/trim` & `TRIM`):** Working-set and conversation trim command plus trim-before-stop grace window at RAM critical on Windows.
-- **Legacy pack backfill (`--legacy-pack`) & converter guards:** `tools/convert/convert.py --legacy-pack`, `--compat-bf16` Q8_0 projections, `--ignore-meta`, and `dflash2/data` compatibility.
+---
 
-## Requirements
+## Verified Benchmarks (`Qwen4-35B-A3B`, Single RTX 4090)
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Ada Lovelace GPU (`sm_89`, RTX 40-series) ([platforms](docs/platforms.md)).
-- An NVIDIA driver of the R580 branch or newer, and the CUDA 13 toolkit (or its cuBLAS package): Basalt loads cuBLAS at run time.
-- To build: CMake 3.30+ with Ninja and GCC 13+ on Linux, or Visual Studio 2022+ with its C++ workload on Windows.
-- Enough system RAM for the experts that do not fit in VRAM.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
-- For the v0.9.0 Windows archives, install the
-  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-  matching the archive (x64 or Arm64). Without it, even `basalt.exe doctor` can exit silently with `0xC0000135`.
-  Current source builds link the MSVC runtime statically by default.
+**Test Conditions:**
+- **Hardware:** Headless RTX 4090 (`sm_89`, `24,138 MiB` VRAM, `+150 MHz` core / `12,100 MHz` eff. mem = `1,161.6 GB/s`, `450 W` unless noted, `gpu-unlock-ada` active), Ryzen 9 7950X3D, 64 GB DDR5-6200, Windows 11, CUDA 13.4.
+- **Flags:** `--seed 42 --kv int8 --ple-io ram --vram-reserve-mib 0` (DFlash 2 drafter on).
+- **KLD Fairness:** Every pack uses the **identical `IQ4_NL` (`10.7 GiB`) RAM Engram table and `dense_i8` / `hc_fp8` trunk** (`30.3 GiB` total, `4.50 bpp` experts). Scored against the official BF16 reference (`jesdga/basalt-quality-v2`, `ref_qwen4_35b_assistant.safetensors`, **410 conversations / 201,448 assistant rows**).
 
-## Quick start
+| Engine / Pack (`30.3 GiB`, identical `IQ4_NL` Engram) | `pp4096` (eng) | `pp16384` (eng / wall) | `tg conv` | `tg struct` | `tg prose` | Smoke KLD (`21` convs) | **Full 410-Conv BF16 KLD** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Stock `Basalt-Ada` (`NVFP4`, FP16 `ada_gemm`, `396 W`) | `15,262` | `18,851` / `17,157` | `379` | `825` | `281` | `0.054838` | `0.071760` |
+| **Adabess + Stock `NVFP4`** (`type 40`, zero repacking!) | **`21,188`** | **`24,749` / `24,060`** | **`408`** | **`892`** | **`328`** | `0.054838` | `0.071760` |
+| **Adabess `B=16 LM_31`** (`type 48`, auto-detected!) | `20,965` | **`24,782` / `24,051`** | **`425`** | **`897-905`** | **`348`** | **`0.050374`** | **`0.066726`** (**`-15.4%` expert KLD vs `NVFP4`!**) |
+| **Adabess `IMMA-U4-G64`** (`type 49`, auto-detected!) | **`22,927`** | **`26,772` / `25,926`** (`27,761` Fast) | `403` | `888` | `313` | `0.057905` | `0.074853` (`1.1969` PPL on 8K `conv 410`!) |
 
-Either unpack a prebuilt archive (Linux and Windows x64) from a
-[release](https://github.com/KurrynDev13/Basalt-Ada/releases) and make the server's Python environment in its folder with
-[uv](https://docs.astral.sh/uv/getting-started/installation/):
+### Highlights
+- **Works out-of-the-box on existing stock `NVFP4` packs:** **`+39%` `pp4096`**, **`+31%` engine / `+40%` wall `pp16384`**, **`+17%` prose decode**, **`-511.5 MiB` 16K scratch VRAM**, and **0.000000 KLD change**.
+- **`type 48` (`LM31_ROT`) -> Quality &amp; All-Round best:** Beats official `NVFP4` (`0.07176`) and consumer Blackwell (`0.0713`) on full 410-conv BF16 KLD (**`0.066726`**, `93.86%` top-1, `PPL 1.2239` vs `1.2302`) at the exact same `30.3 GiB` / `4.50 bpp` size. Higher BF16 fidelity boosts DFlash 2 acceptance (`67.5%` conv / `63.0%` prose), pushing real decode to **`425` conv / `897-905` struct / `348` prose tok/s**.
+- **`type 49` (`IMMA_U4_G64`) -> Best Prefill Speed:** Executes native `mma.sync.aligned.m16n8k64.row.col.s32.s4.u4.s32` with `0x4B400000` accumulator seeding (zero `I2F`) and 2-term residual `down_proj`, hitting **`26.8K` engine / `25.9K` wall** (`+42%` eng / `+51%` wall over stock `Basalt-Ada`) while beating `NVFP4 W4A8` on 8K `conv 410` (`1.1969` vs `1.2085` PPL).
 
-```sh
-cd basalt-ada-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
+---
+
+## What Adabess Adds Over Basalt-Ada
+
+### Lossless Engine Upgrades (Active Automatically on Stock `NVFP4` Packs)
+- **Flat GPU-grouped `W4A8` `k=64` `IMMA.S8` MoE prefill (`src/prefill/moe_fp4_ada.cuh`):** Collapses `~3,092` launches/pass to 2 flat batches/layer, decodes `UE4M3` via hardware `cvt.rn.f16x2.e4m3x2` (plus exact 0-ULP software fallback for `sm_86` Ampere) and branchless `0xC8643210u` register LUT, folding 4 sub-blocks into back-to-back `mma.m16n8k32.s8.s8`. Set `BASALT_ADA_W4A8=0` to force FP16 fallback.
+- **BF16 `dm16` + `HcCombine` fusion (`src/prefill/moe_fp4_ada.cuh`):** Enables `tma_fits()` on Ada so `down_proj` writes BF16 `dm16` and `hc_read_kernel` fuses the MoE combine in shared memory &mdash; eliminating `moe_combine_kernel<8>` and saving **`511.5 MiB`** of 16K scratch VRAM (`3.33 -> 2.83 GiB`).
+- **3-stage bank-conflict-free `128x128x64` `dense_i8` prefill (`src/prefill/i8_gemm_ada.cuh`):** Fixes 2-way `ldmatrix` bank conflicts (`(row >> 1) & 3`), upgrades `64x128` 2-stage -> `128x128` 3-stage, uses `ldmatrix.x4` on `B`, 2D L2 swizzling, hoisted scales, and 16-byte coalesced wide stores (0-ULP bit-identical `INT32` sums).
+- **8-warp 3-stage `RowFast` `fp8_a8` prefill (`src/kernels/cuda/fp8_gemm.cu`):** Fixes 2-way bank conflicts and pairs `[256x8192]` `hc_down` row tiles to share activations in L2.
+- **`32x8` `IMMA.16832` `dense_sk_mma_kernel` decode (`src/models/qwen4exp/kernels/dense_sk.cu`):** Uses Tensor Cores for `T = 4..8` DFlash 2 verify windows (bit-identical `Chain<CH>` order, `+11 to +32 tok/s` on `struct`).
+- **Exact `--vram-reserve-mib` (`engine_run.cpp`, `prompt_read.cpp`):** Honors explicit `--vram-reserve-mib 0` on headless GPUs without the 256 MiB floor or hidden `1 GiB` `kOwnHeadroom`, keeping full upstream safety when omitted.
+
+### Native Auto-Detect `.basalt` Formats (`type 48` &amp; `type 49`)
+- **`GGML_TYPE_LM31_ROT = 48` (`B=16` Rotated Lloyd-Max 31):**
+  - Full-width Rademacher FWHT ($H_{2048} D$ / $H_{512} D$) + 262K-token 6-domain GPTQ with exact per-expert `512x512` `down_proj` Hessians onto the 16-level symmetric Gaussian Lloyd-Max grid `+/-{1, 4, 7, 10, 14, 18, 23, 31}` (`4.50 bpp`, exact `36 B / 64` block).
+  - Prefill runs `W4A8` (`MULT_S = 128, >> 5, INV_D = 0.25`, `44.65 dB` pure fold). Loop-free native decode (`src/kernels/cuda/iq_kernels.cu`) unpacks 4 weights per `__byte_perm` (`PRMT`) instruction with fused `H_2048`/`H_512` FWHT (0 extra launches). Compatible with `sm_86`, `sm_89`, and `sm_120`.
+- **`GGML_TYPE_IMMA_U4_G64 = 49` (`G=64` Native `IMMA.16864`):**
+  - Contiguous 64B-aligned `u4` codes (`524,288 B`) + row-major `half2(scale, zero)` (`65,536 B`) per matrix = exact `1,769,488 B` drop-in expert blob (`4.50 bpp`).
+  - Prefill runs native `mma.m16n8k64.s4.u4` seeded with `0x4B400000` (zero `I2F`), with 2-term residual `s4` on `down_proj` and `< 4096` prompts (`BASALT_ADA_IMMA_TWO_GU=1` enables 2-term `gate_up` everywhere). Loop-free native decode centers `u4 -> s8` via zero-carry `((w + 0x78787878u) ^ 0x80808080u)` + exact `d * qsum` (`+8.1 dB` dot precision).
+
+---
+
+## Quick Start &amp; Building From Source
+
+### Requirements
+- NVIDIA Ada Lovelace GPU (`sm_89`, RTX 40-series), driver R580+ and CUDA 13 toolkit (`cublas64_13.dll` / `cublasLt64_13.dll`).
+- CMake 3.30+, Ninja, and Visual Studio 2022+ (Windows x64) or GCC 13+ (Linux x64).
+
+### Build (Windows x64)
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded ^
+  -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp
+cmake --build build --target basalt basalt-bench -j 16
 ```
 
-Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
-
-```sh
-git clone https://github.com/KurrynDev13/Basalt-Ada && cd Basalt-Ada
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=all
-cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basalt-vision
-```
-
-Optional, to build only some models (or add `-DPEER_AMPERE=ON` for `sm_86` peer expert tiers):
-
+### Build (Linux x64)
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp
-cmake --build build
+cmake --build build --target basalt basalt-bench -j $(nproc)
 ```
 
-Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time: download a CUDA 13 `libcublas` zip from NVIDIA's redist folder
-(`https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/`, or `windows-arm64/` on Arm64)
-and copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
-that folder on `PATH`), or install the CUDA 13 toolkit; `doctor` names the cuBLAS DLL it could not load:
-
-```sh
-bin/basalt doctor
-```
-
-On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
-
-If you serve from a config file, run `bin/basalt doctor --config basalt_config.json` with the same file.
-This checks the configured host, port and model paths. A bare `doctor` checks the default port 8080.
-
-This example uses one Ada Lovelace card. From the Basalt-Ada folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
-
-```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
-```
-
-`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
-replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
-contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
-
-Put the settings in `basalt_config.json`:
-
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
-  "server": { "port": 8080 }
-}
-```
-
-```sh
-bin/basalt serve --config basalt_config.json
-```
-
-On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
-
-Send the first message with the OpenAI-compatible API:
-
-```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-```
-
-In PowerShell:
-
+### Run &amp; Benchmark
 ```powershell
-$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
+.\bin\basalt.exe doctor
+.\bin\basalt.exe serve --model Qwen4-35B-A3B-LM31-B16.basalt --kv int8 --ple-io ram --vram-reserve-mib 0
+.\bin\basalt-bench.exe --model Qwen4-35B-A3B-LM31-B16.basalt --seed 42 -t conv,struct,prose -p 4096,16384 -- --kv int8 --ple-io ram --vram-reserve-mib 0
+.\bin\basalt-bench.exe --model Qwen4-35B-A3B-LM31-B16.basalt --quality ref_qwen4_35b_assistant.safetensors
 ```
 
-See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
-The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
+### Reproducible Splicing Tools (`tools/adabess/`)
+- `tools/adabess/splice_lm31_b16.py` &mdash; Quantizes BF16 `Qwen4-35B-A3B` experts into `type 48` (`LM31_ROT`) using calibration stats &amp; per-expert Hessians.
+- `tools/adabess/splice_imma_u4_g64.py` &mdash; Quantizes BF16 experts into `type 49` (`IMMA_U4_G64`) with optional `--cd-passes 2` Hessian Coordinate Descent.
+- `tools/adabess/retag_pack.py` &mdash; 1-second in-place `experts.layout` type retagger.
 
-## Models
-
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
-| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) | [precision](docs/precision/museglimmer.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
-
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
-
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with further models to follow.
-
-All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
-
-## Video
-
-Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4, GLM-5.3-Flash and Mistral 5 Nano do not. A video is named like an image in a chat message, and needs
-`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
-How a request names a video, and the limits: [video](docs/running.md#video).
+---
 
 ## Documentation
 
-- **About:** [what Basalt is and who makes it](docs/about.md).
-- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md), [Mistral 5 Nano](docs/models/mistral5.md), [Muse Glimmer 1.5](docs/models/museglimmer.md),
-  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
+Full upstream Basalt documentation lives in `docs/`: [running](docs/running.md), [configuration](docs/configuration/index.md), [models](docs/models/index.md), [precision](docs/precision/index.md), [API](docs/api.md), and [file format](docs/model-file.md).
 
-## Credits
+## Credits &amp; License
 
-- **Upstream:** [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (`jesdga95`) and [contributors](https://github.com/jesdga95/basalt/graphs/contributors).
-- **Basalt-Ada contributors:** [KurrynDev13](https://github.com/KurrynDev13), [BenjaminBilbro](https://github.com/BenjaminBilbro), [briancappello](https://github.com/briancappello), [dunkman](https://github.com/dunkman), [akodoreign](https://github.com/akodoreign), [damien1141](https://github.com/damien1141), [chenwenqing550-source](https://github.com/chenwenqing550-source), [yusrmuttaqien](https://github.com/yusrmuttaqien), [raph559](https://github.com/raph559), and [BrilZliaN](https://github.com/BrilZliaN).
-- **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Mistral AI](https://huggingface.co/mistralai) (Mistral 5 Nano) and [Meta](https://huggingface.co/meta-models) (Muse Glimmer 1.5), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
+- **Upstream Engine:** [Basalt](https://github.com/jesdga95/basalt) by Jes &mdash; s Gulfo (`jesdga95`) and contributors.
+- **Ada Base Fork:** [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) by `KurrynDev13` and contributors.
+- **Adapted Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), [Infernix](https://github.com/Wallawalla47/Infernix) (Apache-2.0), [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), and [NInfer](https://github.com/Neroued/ninfer) (Apache-2.0). See [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+Licensed under the MIT License &mdash; see [LICENSE](LICENSE).
