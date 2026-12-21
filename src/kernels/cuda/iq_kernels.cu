@@ -591,10 +591,17 @@ __device__ __forceinline__ int lm31_dec4_hi(uint32_t w32) {
     return (int) ((mags ^ (s_lsb * 0xFFu)) + s_lsb);
 }
 
+__device__ __forceinline__ float ada_ue4m3_to_f32_sw(uint32_t c) {
+    c &= 0x7Fu;
+    if (c == 0x7Fu) return 0.0f;
+    if (c < 8u) return (float) c * 0.001953125f;
+    return __uint_as_float((c << 20) + 0x3C000000u);
+}
 __device__ __forceinline__ void lm31_unpack_block(const uint8_t* __restrict__ blk, int (&q)[4][4], float (&sc)[4]) {
     uint32_t sc4;
     memcpy(&sc4, blk, 4);
     sc4 &= 0x7F7F7F7Fu;
+#if __CUDA_ARCH__ >= 890
     uint16_t lo = uint16_t(sc4 & 0xFFFFu), hi = uint16_t(sc4 >> 16);
     uint32_t h0, h1;
     asm("{ .reg .b32 z; mov.b32 z, 0; cvt.rn.f16x2.e4m3x2 %0, %1; max.f16x2 %0, %0, z; }" : "=r"(h0) : "h"(lo));
@@ -602,6 +609,12 @@ __device__ __forceinline__ void lm31_unpack_block(const uint8_t* __restrict__ bl
     float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
     float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
     sc[0] = f01.x; sc[1] = f01.y; sc[2] = f23.x; sc[3] = f23.y;
+#else
+    sc[0] = ada_ue4m3_to_f32_sw(sc4);
+    sc[1] = ada_ue4m3_to_f32_sw(sc4 >> 8);
+    sc[2] = ada_ue4m3_to_f32_sw(sc4 >> 16);
+    sc[3] = ada_ue4m3_to_f32_sw(sc4 >> 24);
+#endif
 #pragma unroll
     for (int sb = 0; sb < 4; ++sb) {
         uint32_t w0, w1;
