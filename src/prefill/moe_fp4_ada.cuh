@@ -899,15 +899,28 @@ __device__ __forceinline__ float w4a8_i32_to_f32(int s) {
     return __uint_as_float(bits) - 12582912.0f;
 }
 
+__device__ __forceinline__ float ada_ue4m3_to_f32_sw(uint32_t c) {
+    c &= 0x7Fu;
+    if (c == 0x7Fu) return 0.0f;
+    if (c < 8u) return (float) c * 0.001953125f;
+    return __uint_as_float((c << 20) + 0x3C000000u);
+}
 __device__ __forceinline__ void w4a8_ue4m3x4(uint32_t sc4, float& s0, float& s1, float& s2, float& s3) {
     sc4 &= 0x7F7F7F7Fu;
-    uint16_t b_lo = uint16_t(sc4 & 0xFFFFu), b_hi = uint16_t(sc4 >> 16);
-    uint32_t h_lo, h_hi;
-    asm("{ .reg .b32 z; mov.b32 z, 0; cvt.rn.f16x2.e4m3x2 %0, %1; max.f16x2 %0, %0, z; }" : "=r"(h_lo) : "h"(b_lo));
-    asm("{ .reg .b32 z; mov.b32 z, 0; cvt.rn.f16x2.e4m3x2 %0, %1; max.f16x2 %0, %0, z; }" : "=r"(h_hi) : "h"(b_hi));
-    float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h_lo));
-    float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h_hi));
+#if __CUDA_ARCH__ >= 890
+    uint16_t lo = uint16_t(sc4 & 0xFFFFu), hi = uint16_t(sc4 >> 16);
+    uint32_t h0, h1;
+    asm("{ .reg .b32 z; mov.b32 z, 0; cvt.rn.f16x2.e4m3x2 %0, %1; max.f16x2 %0, %0, z; }" : "=r"(h0) : "h"(lo));
+    asm("{ .reg .b32 z; mov.b32 z, 0; cvt.rn.f16x2.e4m3x2 %0, %1; max.f16x2 %0, %0, z; }" : "=r"(h1) : "h"(hi));
+    float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
     s0 = f01.x; s1 = f01.y; s2 = f23.x; s3 = f23.y;
+#else
+    s0 = ada_ue4m3_to_f32_sw(sc4);
+    s1 = ada_ue4m3_to_f32_sw(sc4 >> 8);
+    s2 = ada_ue4m3_to_f32_sw(sc4 >> 16);
+    s3 = ada_ue4m3_to_f32_sw(sc4 >> 24);
+#endif
 }
 
 // WMODE: 0=NVINT4 (-7..7), 1=NVFP4 (E2M1*2), 2=LM_31 (+/-{1,4,7,10,14,18,23,31})

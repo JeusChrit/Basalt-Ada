@@ -19,12 +19,17 @@
 
 #include "basalt/ggml/ggml.h"
 
+#include <array>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 #include <cmath>
 #include <algorithm>
 #include <cstring>
 #include <vector>
 
 namespace basalt::kernels::cpu {
+#include "lm31.inc"
 namespace {
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
@@ -245,6 +250,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     if (gu_type == GGML_TYPE_LM31_ROT || gu_type == GGML_TYPE_IMMA_U4_G64 ||
         d_type == GGML_TYPE_LM31_ROT || d_type == GGML_TYPE_IMMA_U4_G64) {
+        if (gu_type == GGML_TYPE_LM31_ROT && (n_embd != 2048 || n_ff != 512)) {
+            err = "LM31 requires 2048 x 512 expert geometry";
+            return false;
+        }
         if (up_type != gu_type || d_type != gu_type) {
             err = "native experts: Ada rotated type " + std::to_string(gu_type) + " requires uniform gate/up/down";
             return false;
@@ -376,6 +385,7 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (f.gu_type == GGML_TYPE_LM31_ROT) return lm_quant(x,f.n_embd,dst);
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
         std::memcpy(dst, x, f.act_bytes);
         return;
@@ -384,6 +394,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (f.gu_type == GGML_TYPE_LM31_ROT) return lm_quant(h,f.n_ff,dst);
     if (f.d_act == kNativeActF32) {
         std::memcpy(dst, h, f.h_bytes);
         return;
@@ -400,6 +411,17 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.gu_type == GGML_TYPE_LM31_ROT) {
+        const auto dot=lm_kernel();
+        float scales[3];
+        std::memcpy(scales,blob+f.bytes-f.tail,sizeof(scales));
+        for(int r=r0;r<r1;++r) for(int t=0;t<nt;++t) {
+            float g=dot(blob+r*f.gu_row,act[t],f.n_embd)*scales[0];
+            float u=dot(blob+f.up_off+r*f.up_row,act[t],f.n_embd)*scales[1];
+            ff[t][r]=(g/(1.f+std::exp(-g)))*u;
+        }
+        return;
+    }
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
@@ -537,6 +559,14 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.gu_type == GGML_TYPE_LM31_ROT) {
+        const auto dot=lm_kernel();
+        float scale;
+        std::memcpy(&scale,blob+f.bytes-f.tail+8,sizeof(scale));
+        for(int r=r0;r<r1;++r) for(int t=0;t<nt;++t)
+            out[t][r]=dot(blob+f.down_off+r*f.d_row,hq[t],f.n_ff)*scale;
+        return;
+    }
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
